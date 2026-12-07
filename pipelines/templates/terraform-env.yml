@@ -1,0 +1,90 @@
+# Plan + manual-approval Apply for one environment.
+# Approval: configure an "Approvals" check on the Azure DevOps Environment `tf-<env>`.
+parameters:
+  - name: env
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: dependsOn
+    type: object
+    default: []
+
+stages:
+  - stage: plan_${{ parameters.env }}
+    displayName: Plan ${{ parameters.env }}
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - job: plan
+        displayName: terraform plan (${{ parameters.env }})
+        steps:
+          - template: terraform-setup.yml
+          - task: AzureCLI@2
+            displayName: terraform init + plan
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: $(Build.SourcesDirectory)
+              inlineScript: |
+                set -euo pipefail
+                export ARM_USE_OIDC=true ARM_CLIENT_ID=$servicePrincipalId ARM_OIDC_TOKEN=$idToken \
+                       ARM_TENANT_ID=$tenantId ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                terraform init -input=false -lockfile=readonly \
+                  -backend-config=envs/${{ parameters.env }}/backend.hcl
+                terraform plan -input=false -var-file=envs/${{ parameters.env }}/terraform.tfvars -out=tfplan
+
+                # Human-readable plan in the run summary, so the approver reviews exactly what will be applied.
+                # `terraform show` masks sensitive values.
+                {
+                  echo "## Terraform plan - ${{ parameters.env }} (commit $(Build.SourceVersion))"
+                  echo
+                  echo '```'
+                  terraform show -no-color tfplan
+                  echo '```'
+                } > "$(Agent.TempDirectory)/plan-${{ parameters.env }}.md"
+                echo "##vso[task.uploadsummary]$(Agent.TempDirectory)/plan-${{ parameters.env }}.md"
+          # Only the binary plan is published (not sources, .git or .terraform).
+          # It may contain sensitive values: restrict access and retention of pipeline artifacts at project level.
+          - task: PublishPipelineArtifact@1
+            displayName: Publish plan
+            inputs:
+              targetPath: $(Build.SourcesDirectory)/tfplan
+              artifact: plan-${{ parameters.env }}
+              publishLocation: pipeline
+
+  # Apply only on main, and only after a human approves the Environment check.
+  - stage: apply_${{ parameters.env }}
+    displayName: Apply ${{ parameters.env }}
+    dependsOn: plan_${{ parameters.env }}
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: apply
+        displayName: terraform apply (${{ parameters.env }})
+        environment: tf-${{ parameters.env }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Same commit as the plan stage (same pipeline run).
+                - checkout: self
+                - download: current
+                  artifact: plan-${{ parameters.env }}
+                - template: terraform-setup.yml
+                - task: AzureCLI@2
+                  displayName: terraform apply (saved plan)
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    workingDirectory: $(Build.SourcesDirectory)
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true ARM_CLIENT_ID=$servicePrincipalId ARM_OIDC_TOKEN=$idToken \
+                             ARM_TENANT_ID=$tenantId ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                      # Provider versions come from the committed lock file; any mismatch fails the init.
+                      terraform init -input=false -lockfile=readonly \
+                        -backend-config=envs/${{ parameters.env }}/backend.hcl
+                      # Terraform refuses a stale plan if the state changed since the plan stage.
+                      terraform apply -input=false "$(Pipeline.Workspace)/plan-${{ parameters.env }}/tfplan"

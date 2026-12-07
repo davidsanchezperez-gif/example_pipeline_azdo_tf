@@ -1,0 +1,177 @@
+# Terraform pipeline:
+#   quality (validate, lint, security, secrets, cost) -> (plan -> approval -> apply) for dev, pre, prd in sequence.
+# Apply runs only on main and always requires human approval (Environment checks tf-dev/tf-pre/tf-prd).
+trigger:
+  branches:
+    include: [main]
+  paths:
+    exclude: ['*.md']
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Tool versions and SHA-256 of the linux amd64 archive (verified against each project's official checksums file).
+  # Policy: pin exact versions, prefer releases >= 14 days old, bump via PR. [TO CONFIRM] with DSI
+  - name: TERRAFORM_VERSION
+    value: '1.16.7'
+  - name: TERRAFORM_SHA256
+    value: '5454efcf7fc87f0c2113111b9a5c7182f0ca1c6f0f23a1e110a50770a8fe473b'
+  - name: TFLINT_VERSION
+    value: '0.66.0'
+  - name: TFLINT_SHA256
+    value: '22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e'
+  - name: GITLEAKS_VERSION
+    value: '8.30.1'
+  - name: GITLEAKS_SHA256
+    value: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
+  - name: TRIVY_VERSION
+    value: '0.76.2'
+  - name: TRIVY_SHA256
+    value: 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf'
+  - name: INFRACOST_VERSION
+    value: '0.10.50'
+  - name: INFRACOST_SHA256
+    value: '409b2d530738fccb7c52b50c63af606b782965ac3c25e213782efca44dd7b293'
+  # Checkov (3.4.7) and Semgrep (1.186.0) are pinned with hashes in tools/requirements-*.txt
+  - name: PYTHON_VERSION
+    value: '3.12' # must match the interpreter used to generate tools/requirements-*.txt
+  # Variable group `infracost` with secret INFRACOST_API_KEY (free key from `infracost auth login`).
+  - group: infracost
+
+stages:
+  - stage: quality
+    displayName: Quality & Security
+    jobs:
+      # --- Terraform fmt + validate + tflint ---
+      - job: terraform_lint
+        displayName: Terraform fmt / validate / tflint
+        steps:
+          - template: pipelines/templates/terraform-setup.yml
+          - bash: terraform fmt -check -recursive -diff
+            displayName: terraform fmt -check
+          - bash: |
+              set -euo pipefail
+              terraform init -backend=false -input=false
+              terraform validate
+            displayName: terraform validate
+          - bash: |
+              set -euo pipefail
+              bash pipelines/scripts/install-verified.sh \
+                "https://github.com/terraform-linters/tflint/releases/download/v$(TFLINT_VERSION)/tflint_linux_amd64.zip" \
+                "$(TFLINT_SHA256)" zip tflint tflint
+              tflint --version
+              tflint --init
+              tflint --recursive --minimum-failure-severity=warning
+            displayName: tflint
+
+      # --- Secrets: never let credentials reach the repo (scans full git history) ---
+      - job: secrets_scan
+        displayName: Secrets scan (gitleaks)
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - bash: |
+              set -euo pipefail
+              bash pipelines/scripts/install-verified.sh \
+                "https://github.com/gitleaks/gitleaks/releases/download/v$(GITLEAKS_VERSION)/gitleaks_$(GITLEAKS_VERSION)_linux_x64.tar.gz" \
+                "$(GITLEAKS_SHA256)" tgz gitleaks gitleaks
+              gitleaks git . --config .gitleaks.toml --redact --verbose --exit-code 1
+            displayName: gitleaks
+
+      # --- IaC security (policy as code) ---
+      - job: checkov
+        displayName: Checkov
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+          - bash: |
+              set -euo pipefail
+              python -m venv "$(Agent.TempDirectory)/checkov-venv"
+              "$(Agent.TempDirectory)/checkov-venv/bin/pip" install -q --require-hashes -r tools/requirements-checkov.txt
+              "$(Agent.TempDirectory)/checkov-venv/bin/checkov" --config-file .checkov.yaml \
+                --output cli --output junitxml --output-file-path console,$(Build.ArtifactStagingDirectory)
+            displayName: checkov
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            displayName: Publish checkov results
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: $(Build.ArtifactStagingDirectory)/results_junitxml.xml
+              testRunTitle: Checkov
+
+      # --- SAST rules (Terraform + secrets rulesets) ---
+      - job: semgrep
+        displayName: Semgrep
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+          - bash: |
+              set -euo pipefail
+              python -m venv "$(Agent.TempDirectory)/semgrep-venv"
+              "$(Agent.TempDirectory)/semgrep-venv/bin/pip" install -q --require-hashes -r tools/requirements-semgrep.txt
+              "$(Agent.TempDirectory)/semgrep-venv/bin/semgrep" scan --metrics=off --error \
+                --config p/terraform --config p/secrets .
+            displayName: semgrep
+
+      # --- Vulnerabilities and misconfigurations ---
+      - job: trivy
+        displayName: Trivy (vulnerabilities + misconfig)
+        steps:
+          - bash: |
+              set -euo pipefail
+              bash pipelines/scripts/install-verified.sh \
+                "https://github.com/aquasecurity/trivy/releases/download/v$(TRIVY_VERSION)/trivy_$(TRIVY_VERSION)_Linux-64bit.tar.gz" \
+                "$(TRIVY_SHA256)" tgz trivy trivy
+              trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 1 --no-progress .
+            displayName: trivy fs
+
+      # --- Cost estimate per environment (informative, does not block) ---
+      - job: infracost
+        displayName: Infracost
+        steps:
+          - bash: |
+              set -euo pipefail
+              bash pipelines/scripts/install-verified.sh \
+                "https://github.com/infracost/infracost/releases/download/v$(INFRACOST_VERSION)/infracost-linux-amd64.tar.gz" \
+                "$(INFRACOST_SHA256)" tgz infracost-linux-amd64 infracost
+              mkdir -p $(Build.ArtifactStagingDirectory)/infracost
+              for env in dev pre prd; do
+                infracost breakdown --path . \
+                  --terraform-var-file envs/$env/terraform.tfvars \
+                  --format json --out-file $(Build.ArtifactStagingDirectory)/infracost/$env.json
+                echo "=== $env ==="
+                infracost output --path $(Build.ArtifactStagingDirectory)/infracost/$env.json --format table
+              done
+            displayName: infracost breakdown
+            env:
+              INFRACOST_API_KEY: $(INFRACOST_API_KEY)
+          - task: PublishPipelineArtifact@1
+            displayName: Publish cost reports
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/infracost
+              artifact: infracost
+
+  - template: pipelines/templates/terraform-env.yml
+    parameters:
+      env: dev
+      serviceConnection: sc-terraform-dev # [TO CONFIRM]
+      dependsOn: [quality]
+
+  - template: pipelines/templates/terraform-env.yml
+    parameters:
+      env: pre
+      serviceConnection: sc-terraform-pre # [TO CONFIRM]
+      dependsOn: [apply_dev]
+
+  - template: pipelines/templates/terraform-env.yml
+    parameters:
+      env: prd
+      serviceConnection: sc-terraform-prd # [TO CONFIRM]
+      dependsOn: [apply_pre]

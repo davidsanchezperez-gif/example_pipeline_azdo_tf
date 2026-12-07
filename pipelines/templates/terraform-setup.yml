@@ -1,0 +1,8 @@
+# Installs the pinned Terraform version, verifying its SHA-256.
+steps:
+  - bash: |
+      bash pipelines/scripts/install-verified.sh \
+        "https://releases.hashicorp.com/terraform/$(TERRAFORM_VERSION)/terraform_$(TERRAFORM_VERSION)_linux_amd64.zip" \
+        "$(TERRAFORM_SHA256)" zip terraform terraform
+      terraform version
+    displayName: Install Terraform $(TERRAFORM_VERSION)

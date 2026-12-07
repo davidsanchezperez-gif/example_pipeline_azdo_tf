@@ -1,0 +1,13 @@
+framework:
+  - terraform
+directory:
+  - .
+compact: true
+quiet: true
+download-external-modules: false
+# Every skip needs a justification and a decision owner.
+skip-check:
+  - CKV_AZURE_206  # Replication is per environment (LRS dev/pre, GRS prd via tfvars); module default is LRS. [TO CONFIRM]
+  - CKV_AZURE_59   # Public network access kept on for first deployment; restrict with private endpoint later. [TO CONFIRM]
+  - CKV2_AZURE_33  # Private endpoint out of scope for first deployment (needs network design). [TO CONFIRM]
+  - CKV2_AZURE_1   # Customer-managed keys out of scope for first deployment (needs Key Vault). [TO CONFIRM]

@@ -1,0 +1,6 @@
+title = "gitleaks config"
+
+[extend]
+useDefault = true
+
+# [allowlist] add justified false positives here (paths/regexes), never real secrets.
