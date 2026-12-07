@@ -1,0 +1,62 @@
+# Automated versioning for Azure Repos (Conventional Commits + git-cliff). No Node/Python needed.
+# On every push to main, pipelines/scripts/release.sh:
+#   1. tags the commit of a merged release PR (vX.Y.Z) and publishes its release notes;
+#   2. opens/updates the release PR (`chore(release): vX.Y.Z`) with CHANGELOG.md and version.txt.
+# Humans review and merge the release PR.
+#
+# Required permissions for the build identity ("<Project> Build Service (<org>)") on this repo:
+#   Contribute, Create branch, Create tag, Force push (only needed for refs/heads/release/*),
+#   Contribute to pull requests. Uses System.AccessToken: no PAT or extra secret.
+trigger:
+  branches:
+    include: [main]
+
+pr: none
+
+# One release run at a time.
+lockBehavior: sequential
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # SHA-256 of the linux x86_64 musl archive, checked against the project's official .sha512 file.
+  - name: GIT_CLIFF_VERSION
+    value: '2.14.2'
+  - name: GIT_CLIFF_SHA256
+    value: 'fa21e2fc70046fcfd0e43e5e4613873ab799aff3d9dc8559c00d31b270e417d0'
+
+jobs:
+  - job: release
+    displayName: Version, tag and release PR
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: true
+        persistCredentials: false
+      - bash: |
+          bash pipelines/scripts/install-verified.sh \
+            "https://github.com/orhun/git-cliff/releases/download/v$(GIT_CLIFF_VERSION)/git-cliff-$(GIT_CLIFF_VERSION)-x86_64-unknown-linux-musl.tar.gz" \
+            "$(GIT_CLIFF_SHA256)" tgz "git-cliff-$(GIT_CLIFF_VERSION)/git-cliff" git-cliff
+          git cliff --version
+        displayName: Install git-cliff $(GIT_CLIFF_VERSION)
+      - bash: bash pipelines/scripts/release.sh
+        displayName: Tag, changelog and release PR
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          BUILD_REPOSITORY_ID: $(Build.Repository.ID)
+          BUILD_ARTIFACTSTAGINGDIRECTORY: $(Build.ArtifactStagingDirectory)
+      - bash: |
+          if [ -f "$(Build.ArtifactStagingDirectory)/release-notes.md" ]; then
+            echo "##vso[task.setvariable variable=hasNotes]true"
+          fi
+        displayName: Detect release notes
+      - task: PublishPipelineArtifact@1
+        displayName: Publish release notes
+        condition: and(succeeded(), eq(variables['hasNotes'], 'true'))
+        inputs:
+          targetPath: $(Build.ArtifactStagingDirectory)
+          artifact: release-notes
+          publishLocation: pipeline

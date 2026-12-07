@@ -5,7 +5,7 @@ trigger:
   branches:
     include: [main]
   paths:
-    exclude: ['*.md']
+    exclude: ['*.md', CHANGELOG.md, version.txt]
 
 pr:
   branches:
@@ -47,6 +47,24 @@ stages:
   - stage: quality
     displayName: Quality & Security
     jobs:
+      # --- Conventional Commits: the PR title becomes the squash-merge commit and drives versioning
+      #     (see azure-pipelines-release.yml). Requires "Squash merge" as the only merge type on main. ---
+      - job: commit_lint
+        displayName: PR title (Conventional Commits)
+        condition: eq(variables['Build.Reason'], 'PullRequest')
+        steps:
+          - checkout: self
+            fetchDepth: 1
+          - bash: |
+              set -euo pipefail
+              title="$(curl -sSf --retry 3 -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
+                "$(System.CollectionUri)$(System.TeamProject)/_apis/git/repositories/$(Build.Repository.ID)/pullrequests/$(System.PullRequest.PullRequestId)?api-version=7.1" | jq -r .title)"
+              echo "PR title: $title"
+              printf '%s\n' "$title" | bash pipelines/scripts/check-conventional.sh
+            displayName: check PR title
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
       # --- Terraform fmt + validate + tflint ---
       - job: terraform_lint
         displayName: Terraform fmt / validate / tflint
